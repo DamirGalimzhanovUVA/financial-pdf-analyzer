@@ -1,16 +1,31 @@
 # Financial PDF analyzer
 
-`analyze_pdf.py` renders a bank statement one page at a time, extracts the
-embedded text from the matching page, and submits both the page image and text
-to a local llama.cpp vision server. It identifies transaction-table columns and
-writes one payment per row to an Excel workbook.
+`analyze_pdf.py` uses a local vision-language model once to discover a regular
+expression for a particular bank-statement format. It then applies that verified
+rule locally to every page's exact `pdftotext -layout` output.
 
-The workbook contains a `Payments` sheet for extracted transactions, a
-`Page Audit` sheet containing the source text and final model response for every
-page, and a `JSON Retries` sheet recording invalid responses. When the model
-returns invalid JSON or the wrong payment schema, the script feeds that exact
-response and its validation error back to the model. It retries without a limit
-until the response is valid. The workbook is saved after every completed page.
+This design keeps the VLM responsible for understanding which visible column is
+the transaction value, while deterministic regex matching performs the complete
+statement extraction.
+
+## Verification
+
+The generated Excel workbook contains:
+
+- `Transactions`: every regex match, its exact transaction value, page, source
+  line, complete raw match, and all named capture groups.
+- `Verification`: match and review counts for every page.
+- `Unmatched Candidates`: unmatched lines containing both a date-like token and
+  an amount-like token.
+- `Regex Rule`: the generated pattern, flags, explanation, examples, and original
+  model response.
+- `Regex Retries`: invalid rules and the deterministic validation errors returned
+  to the model for correction.
+- `Page Text`: the exact `pdftotext -layout` input used by the regex.
+
+Before a rule is accepted, the script checks that it compiles, contains the named
+`transaction_value` group, passes verbatim positive and negative examples, finds
+transactions on the sample pages, and completes within a regex timeout.
 
 ## Prerequisites
 
@@ -19,61 +34,57 @@ until the response is valid. The workbook is saved after every completed page.
 - A recent llama.cpp build
 - Python packages from `requirements.txt`
 
-On macOS, Poppler can be installed with:
+On macOS:
 
 ```bash
 brew install poppler
+python3 -m pip install -r requirements.txt
 ```
 
-If `pdftotext` is unavailable, install the supported Python fallback:
+If `pdftotext` is unavailable, the script supports `pypdf` as a fallback:
 
 ```bash
 python3 -m pip install pypdf
 ```
 
-Install the Python dependencies, including the OpenAI-compatible client used to
-connect to the local llama.cpp server:
-
-```bash
-python3 -m pip install -r requirements.txt
-```
-
 ## Run
 
-Start the local vision server:
+Start the 3B vision model:
 
 ```bash
 llama-server \
-  -hf ggml-org/Qwen2.5-VL-7B-Instruct-GGUF:Q4_K_M \
+  -hf ggml-org/Qwen2.5-VL-3B-Instruct-GGUF:Q4_K_M \
   -c 8192 \
+  -ngl 99 \
+  -fa on \
+  --reasoning off \
+  --reasoning-budget 0 \
   --host 127.0.0.1 \
   --port 8080
 ```
 
-In another terminal, analyze a PDF:
+Choose one or two pages that contain representative transaction tables:
 
 ```bash
-python3 analyze_pdf.py statement.pdf
+python3 analyze_pdf.py statement.pdf --sample-pages 2,3
 ```
 
-The default output is `statement.payments.xlsx`. Payment values are kept as
-printed strings so Excel does not silently reinterpret dates, signs, account
-references, or leading zeroes.
+Only the selected pages are rendered and sent to the VLM. Text is extracted
+locally from every page. The default output is `statement.transactions.xlsx`.
 
 Useful options:
 
 ```bash
 python3 analyze_pdf.py statement.pdf \
+  --sample-pages 2,8 \
   --output results.xlsx \
-  --keep-pages rendered-pages \
-  --dpi 180 \
-  --max-tokens 3000
+  --dpi 110 \
+  --max-tokens 1200 \
+  --keep-pages sample-pages
 ```
 
-To use a llama.cpp server at a different address, pass its API base URL:
-
-```bash
-python3 analyze_pdf.py statement.pdf --base-url http://127.0.0.1:9000/v1
-```
+If the statement changes table format partway through, run each format or
+section separately with representative sample pages. A single regex should not
+be trusted across visibly different table layouts.
 
 Run `python3 analyze_pdf.py --help` for all options.

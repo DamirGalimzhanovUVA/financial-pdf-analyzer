@@ -79,7 +79,7 @@ python3 analyze_pdf.py statement.pdf \
   --sample-pages 2,8 \
   --output results.xlsx \
   --dpi 110 \
-  --max-tokens 1200 \
+  --max-tokens 2400 \
   --keep-pages sample-pages
 ```
 

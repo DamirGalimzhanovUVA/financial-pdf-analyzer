@@ -72,8 +72,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-tokens",
         type=int,
-        default=1200,
-        help="Maximum tokens for the one regex-generation response",
+        default=2400,
+        help="Maximum tokens for each regex-generation response (default: 2400)",
     )
     parser.add_argument(
         "--rule-retries",
@@ -294,11 +294,17 @@ def request_model(
     except openai.OpenAIError as error:
         raise RuntimeError(f"llama.cpp request failed: {error}") from error
 
-    if not response.choices or response.choices[0].message.content is None:
+    if not response.choices:
         raise RuntimeError(
             f"Unexpected llama.cpp response: {response.model_dump_json()}"
         )
-    return response.choices[0].message.content
+    choice = response.choices[0]
+    print(f"llama.cpp finish reason: {choice.finish_reason}", file=sys.stderr)
+    if choice.message.content is None:
+        raise RuntimeError(
+            f"Unexpected llama.cpp response: {response.model_dump_json()}"
+        )
+    return choice.message.content
 
 
 def strip_json_fence(content: str) -> str:

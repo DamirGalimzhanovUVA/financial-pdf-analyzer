@@ -31,9 +31,10 @@ The model work currently runs in three stages:
 
 The independent transaction-example validation stage is temporarily commented out in
 `analyze_pdf.py`. The active path checks that the pattern compiles and contains the
-named `transaction_value` group, then applies a timeout during extraction. `MULTILINE`
-mode is always enabled; any additional behavior is expressed inside the pattern with
-inline flags.
+named `transaction_value` group, asks the model to correct malformed patterns up to
+`--rule-retries` times, then applies a timeout during extraction. `MULTILINE` mode is
+always enabled; any additional behavior is expressed inside the pattern with inline
+flags.
 
 ## Prerequisites
 

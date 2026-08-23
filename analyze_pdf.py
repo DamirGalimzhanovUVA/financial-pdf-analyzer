@@ -577,6 +577,57 @@ def generate_validated_pattern(
     raise RuntimeError("Regex generation ended unexpectedly")
 
 
+def generate_compilable_pattern(
+    client: openai.OpenAI,
+    model: str,
+    original_message: dict,
+    initial_model_response: str,
+    max_tokens: int,
+    retries: int,
+) -> tuple[str, object, str, list[dict[str, str]]]:
+    failures = []
+    model_response = initial_model_response
+    for attempt in range(retries + 1):
+        try:
+            pattern = parse_regex_pattern(model_response)
+            compiled = compile_pattern(pattern)
+            return pattern, compiled, model_response, failures
+        except InvalidRegexRuleError as error:
+            validation_error = str(error)
+            failures.append(
+                {
+                    "attempt": str(attempt + 1),
+                    "validation_error": validation_error,
+                    "model_response": model_response,
+                }
+            )
+            if attempt == retries:
+                raise RuntimeError(
+                    "Could not obtain a compilable regex after "
+                    f"{retries + 1} attempts: {validation_error}"
+                ) from error
+            print(
+                f"Malformed regex; requesting correction ({attempt + 1}/{retries}): "
+                f"{validation_error}",
+                file=sys.stderr,
+            )
+            messages = [
+                original_message,
+                {"role": "assistant", "content": model_response},
+                {
+                    "role": "user",
+                    "content": (
+                        "The regex is malformed and failed to compile with this "
+                        f"error:\n{validation_error}\n\nReturn a corrected regex pattern "
+                        "only. Do not return JSON, Markdown, flags, examples, or an "
+                        "explanation."
+                    ),
+                },
+            ]
+            model_response = request_model(client, model, messages, max_tokens)
+    raise RuntimeError("Regex compilation retry loop ended unexpectedly")
+
+
 def line_number_at(text: str, position: int) -> int:
     return text.count("\n", 0, position) + 1
 
@@ -866,12 +917,16 @@ def main() -> int:
         #     args.rule_retries,
         #     args.regex_timeout,
         # )
-        pattern = parse_regex_pattern(initial_pattern_response)
-        compiled = compile_pattern(pattern)
-        pattern_response = initial_pattern_response
+        pattern, compiled, pattern_response, failures = generate_compilable_pattern(
+            client,
+            args.model,
+            regex_message,
+            initial_pattern_response,
+            args.max_tokens,
+            args.rule_retries,
+        )
         validation_examples = []
         validation_response = "Runtime validation stage disabled"
-        failures = []
     finally:
         if temporary_directory is not None:
             temporary_directory.cleanup()

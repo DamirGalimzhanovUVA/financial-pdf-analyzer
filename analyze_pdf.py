@@ -22,17 +22,8 @@ TRANSACTION_COLUMNS = [
     "captured_groups_json",
 ]
 
-ALLOWED_REGEX_FLAGS = {
-    "ASCII",
-    "DOTALL",
-    "IGNORECASE",
-    "MULTILINE",
-    "VERBOSE",
-}
-
-
 class InvalidRegexRuleError(RuntimeError):
-    """The model response does not contain a safe, valid extraction rule."""
+    """A generated regex or its independent validation data is invalid."""
 
 
 def parse_args() -> argparse.Namespace:
@@ -73,7 +64,7 @@ def parse_args() -> argparse.Namespace:
         "--max-tokens",
         type=int,
         default=9600,
-        help="Maximum tokens for each regex-generation response (default: 2400)",
+        help="Maximum tokens for each model response (default: 9600)",
     )
     parser.add_argument(
         "--rule-retries",
@@ -217,16 +208,10 @@ Python's third-party `regex` module. Horizontal spaces are meaningful. The goal 
 capture every real transaction's transaction value, not its running balance. Debit
 and credit may occupy separate columns, and either one may be blank.
 
-Return only one JSON object with exactly these fields:
-- pattern: a regex string using a required named group (?P<transaction_value>...).
-- flags: an array containing only MULTILINE, IGNORECASE, DOTALL, VERBOSE, or ASCII.
-- transaction_value_group: exactly "transaction_value".
-- explanation: explain how the pattern distinguishes transaction value from balance,
-  totals, headers, and other monetary values.
-- must_match: at least two exact, verbatim transaction substrings copied from the
-  supplied layout text. Each must be matched and capture the correct value.
-- must_not_match: exact, verbatim non-transaction substrings copied from the supplied
-  layout text, such as headers, totals, or balance summaries.
+Return only the regex pattern itself. Do not return JSON, a Markdown fence, an
+explanation, flags, examples, or surrounding quotes. The pattern must use the named
+group (?P<transaction_value>...). MULTILINE mode is applied automatically. If other
+behavior is needed, express it with inline regex flags such as (?i:...) or (?s:...).
 
 Requirements:
 - Preserve the captured value exactly as printed.
@@ -236,18 +221,37 @@ Requirements:
 - Prefer whitespace-column structure and stable labels visible in the samples.
 - Do not use recursive patterns, backtracking control verbs, or nested unbounded
   quantifiers. Keep the expression auditable and reasonably short.
-- Do not invent examples: every must_match and must_not_match string must occur
-  verbatim in the supplied pdftotext output.
 """
     if extra_prompt:
         prompt += f"\nAdditional statement-specific instructions:\n{extra_prompt}\n"
     return prompt
 
 
+def validation_examples_prompt() -> str:
+    return """Independently identify 3 to 5 real transactions from the supplied bank-
+statement sample pages. These examples will be used as ground truth to test a regex
+created in a separate step.
+
+Return only one JSON object with an `examples` array. Every item must contain exactly:
+- page: the supplied PDF page number as an integer.
+- text: an exact, verbatim transaction record copied from that page's pdftotext layout
+  output, including enough row context to distinguish the transaction value from the
+  running balance. Preserve spaces and newlines exactly.
+- transaction_value: the exact debit or credit transaction value printed in that
+  record, not the balance.
+
+Choose representative examples rather than every transaction. Include both debit and
+credit examples when both occur. Do not invent, shorten, reformat, or correct text.
+"""
+
+
 def build_sample_message(
-    page_texts: list[str], sample_pages: list[int], image_paths: dict[int, Path], prompt: str
+    page_texts: list[str],
+    sample_pages: list[int],
+    image_paths: dict[int, Path],
+    instruction: str,
 ) -> dict:
-    content = [{"type": "text", "text": regex_generation_prompt(prompt)}]
+    content = [{"type": "text", "text": instruction}]
     for page in sample_pages:
         text = page_texts[page - 1]
         content.append(
@@ -273,16 +277,19 @@ def request_model(
     model: str,
     messages: list[dict],
     max_tokens: int,
+    json_response: bool = False,
 ) -> str:
     try:
-        response = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=0.0,
-            max_tokens=max_tokens,
-            response_format={"type": "json_object"},
-            reasoning_effort="none",
-        )
+        request = {
+            "model": model,
+            "messages": messages,
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
+            "reasoning_effort": "none",
+        }
+        if json_response:
+            request["response_format"] = {"type": "json_object"}
+        response = client.chat.completions.create(**request)
     except openai.APIStatusError as error:
         raise RuntimeError(
             f"llama.cpp returned HTTP {error.status_code}: {error.response.text}"
@@ -307,7 +314,7 @@ def request_model(
     return choice.message.content
 
 
-def strip_json_fence(content: str) -> str:
+def strip_code_fence(content: str) -> str:
     candidate = content.strip()
     if candidate.startswith("```"):
         lines = candidate.splitlines()
@@ -319,50 +326,60 @@ def strip_json_fence(content: str) -> str:
     return candidate
 
 
-def parse_regex_rule(content: str) -> dict:
+def parse_regex_pattern(content: str) -> str:
+    pattern = strip_code_fence(content)
+    if not pattern:
+        raise InvalidRegexRuleError("Regex pattern is empty")
+    if len(pattern) > 10_000:
+        raise InvalidRegexRuleError("Regex pattern is unreasonably long")
+    if pattern.startswith("{") or pattern.startswith("["):
+        raise InvalidRegexRuleError(
+            "Regex stage returned structured data instead of only the pattern"
+        )
+    return pattern
+
+
+def parse_validation_examples(content: str) -> list[dict]:
     try:
-        result = json.loads(strip_json_fence(content))
+        result = json.loads(strip_code_fence(content))
     except json.JSONDecodeError as error:
         raise InvalidRegexRuleError(
-            f"Invalid JSON at line {error.lineno}, column {error.colno}: {error.msg}"
+            "Invalid validation-example JSON at line "
+            f"{error.lineno}, column {error.colno}: {error.msg}"
         ) from error
 
-    required_types = {
-        "pattern": str,
-        "flags": list,
-        "transaction_value_group": str,
-        "explanation": str,
-        "must_match": list,
-        "must_not_match": list,
-    }
-    if not isinstance(result, dict):
-        raise InvalidRegexRuleError("Response must be a JSON object")
-    for field, field_type in required_types.items():
-        if field not in result:
-            raise InvalidRegexRuleError(f"Response is missing required field {field!r}")
-        if not isinstance(result[field], field_type):
+    if not isinstance(result, dict) or set(result) != {"examples"}:
+        raise InvalidRegexRuleError(
+            "Validation response must contain only an examples array"
+        )
+    examples = result["examples"]
+    if not isinstance(examples, list) or not 1 <= len(examples) <= 8:
+        raise InvalidRegexRuleError(
+            "Validation examples must be an array containing 1 to 8 items"
+        )
+    required_fields = {"page", "text", "transaction_value"}
+    for index, example in enumerate(examples, start=1):
+        if not isinstance(example, dict) or set(example) != required_fields:
             raise InvalidRegexRuleError(
-                f"Field {field!r} must be {field_type.__name__}"
+                f"Validation example {index} must contain exactly page, text, and "
+                "transaction_value"
             )
-    if set(result) != set(required_types):
-        raise InvalidRegexRuleError("Response contains unexpected fields")
-    if result["transaction_value_group"] != "transaction_value":
-        raise InvalidRegexRuleError(
-            "transaction_value_group must be exactly 'transaction_value'"
-        )
-    if not result["pattern"] or len(result["pattern"]) > 10_000:
-        raise InvalidRegexRuleError("Regex pattern is empty or unreasonably long")
-    if not result["must_match"]:
-        raise InvalidRegexRuleError("must_match must contain at least one example")
-    for field in ("flags", "must_match", "must_not_match"):
-        if not all(isinstance(item, str) for item in result[field]):
-            raise InvalidRegexRuleError(f"Every {field} item must be a string")
-    unknown_flags = set(result["flags"]) - ALLOWED_REGEX_FLAGS
-    if unknown_flags:
-        raise InvalidRegexRuleError(
-            f"Unsupported regex flags: {', '.join(sorted(unknown_flags))}"
-        )
-    return result
+        if not isinstance(example["page"], int):
+            raise InvalidRegexRuleError(
+                f"Validation example {index} page must be an integer"
+            )
+        if not isinstance(example["text"], str) or not example["text"]:
+            raise InvalidRegexRuleError(
+                f"Validation example {index} text must be a non-empty string"
+            )
+        if (
+            not isinstance(example["transaction_value"], str)
+            or not example["transaction_value"]
+        ):
+            raise InvalidRegexRuleError(
+                f"Validation example {index} transaction_value must be non-empty"
+            )
+    return examples
 
 
 def load_regex_module():
@@ -376,13 +393,10 @@ def load_regex_module():
     return regex
 
 
-def compile_rule(rule: dict):
+def compile_pattern(pattern: str):
     regex = load_regex_module()
-    flags = regex.VERSION1
-    for flag in rule["flags"]:
-        flags |= getattr(regex, flag)
     try:
-        compiled = regex.compile(rule["pattern"], flags)
+        compiled = regex.compile(pattern, regex.VERSION1 | regex.MULTILINE)
     except regex.error as error:
         raise InvalidRegexRuleError(f"Regex does not compile: {error}") from error
     if "transaction_value" not in compiled.groupindex:
@@ -392,71 +406,137 @@ def compile_rule(rule: dict):
     return compiled
 
 
-def validate_rule(
-    rule: dict, compiled, sample_texts: list[str], timeout: float
+def validate_example_sources(
+    examples: list[dict], sample_page_texts: dict[int, str]
 ) -> None:
-    combined_sample = "\n\n".join(sample_texts)
-    for index, example in enumerate(rule["must_match"], start=1):
-        if example not in combined_sample:
+    for index, example in enumerate(examples, start=1):
+        page_text = sample_page_texts.get(example["page"])
+        if page_text is None:
             raise InvalidRegexRuleError(
-                f"must_match example {index} was not copied verbatim from sample text"
+                f"Validation example {index} refers to a page that was not supplied"
             )
-        try:
-            match = compiled.search(example, timeout=timeout)
-        except TimeoutError as error:
+        if example["text"] not in page_text:
             raise InvalidRegexRuleError(
-                f"Regex timed out on must_match example {index}"
-            ) from error
-        if match is None or not match.group("transaction_value"):
-            raise InvalidRegexRuleError(
-                f"Regex failed must_match example {index}: {example!r}"
+                f"Validation example {index} was not copied verbatim from page "
+                f"{example['page']}"
             )
-    for index, example in enumerate(rule["must_not_match"], start=1):
-        if example not in combined_sample:
+        if example["transaction_value"] not in example["text"]:
             raise InvalidRegexRuleError(
-                f"must_not_match example {index} was not copied verbatim from sample text"
-            )
-        try:
-            match = compiled.search(example, timeout=timeout)
-        except TimeoutError as error:
-            raise InvalidRegexRuleError(
-                f"Regex timed out on must_not_match example {index}"
-            ) from error
-        if match is not None:
-            raise InvalidRegexRuleError(
-                f"Regex incorrectly matched must_not_match example {index}: {example!r}"
+                f"Validation example {index} value does not occur in its exact text"
             )
 
-    sample_match_count = 0
-    for sample_text in sample_texts:
+
+def validate_pattern(
+    compiled,
+    examples: list[dict],
+    sample_page_texts: dict[int, str],
+    timeout: float,
+) -> None:
+    matches_by_page = {}
+    for page, page_text in sample_page_texts.items():
         try:
-            sample_match_count += sum(
-                1 for _ in compiled.finditer(sample_text, timeout=timeout)
-            )
+            matches_by_page[page] = list(compiled.finditer(page_text, timeout=timeout))
         except TimeoutError as error:
-            raise InvalidRegexRuleError("Regex timed out on a complete sample page") from error
-    if sample_match_count == 0:
+            raise InvalidRegexRuleError(
+                f"Regex timed out on complete sample page {page}"
+            ) from error
+    if not any(matches_by_page.values()):
         raise InvalidRegexRuleError("Regex found no transactions on the sample pages")
 
 
-def generate_regex_rule(
+    for index, example in enumerate(examples, start=1):
+        page_text = sample_page_texts[example["page"]]
+        snippet_starts = []
+        search_start = 0
+        while True:
+            snippet_start = page_text.find(example["text"], search_start)
+            if snippet_start < 0:
+                break
+            snippet_starts.append(snippet_start)
+            search_start = snippet_start + 1
+        captured = False
+        for snippet_start in snippet_starts:
+            snippet_end = snippet_start + len(example["text"])
+            for match in matches_by_page[example["page"]]:
+                overlaps = match.start() < snippet_end and match.end() > snippet_start
+                if (
+                    overlaps
+                    and match.group("transaction_value")
+                    == example["transaction_value"]
+                ):
+                    captured = True
+                    break
+            if captured:
+                break
+        if not captured:
+            raise InvalidRegexRuleError(
+                f"Regex did not capture validation value {index} exactly: "
+                f"{example['transaction_value']!r} on page {example['page']}"
+            )
+
+
+def collect_validation_examples(
     client: openai.OpenAI,
     model: str,
     original_message: dict,
-    sample_texts: list[str],
+    sample_page_texts: dict[int, str],
+    max_tokens: int,
+    retries: int,
+) -> tuple[list[dict], str]:
+    messages = [original_message]
+    for attempt in range(retries + 1):
+        model_response = request_model(
+            client, model, messages, max_tokens, json_response=True
+        )
+        try:
+            examples = parse_validation_examples(model_response)
+            validate_example_sources(examples, sample_page_texts)
+            return examples, model_response
+        except InvalidRegexRuleError as error:
+            if attempt == retries:
+                raise RuntimeError(
+                    "Could not obtain valid independent examples after "
+                    f"{retries + 1} attempts: {error}"
+                ) from error
+            print(
+                "Invalid validation examples; requesting correction "
+                f"({attempt + 1}/{retries}): {error}",
+                file=sys.stderr,
+            )
+            messages = [
+                original_message,
+                {"role": "assistant", "content": model_response},
+                {
+                    "role": "user",
+                    "content": (
+                        f"The examples failed source verification:\n{error}\n\n"
+                        "Return corrected JSON using only exact text and values from "
+                        "the supplied pages."
+                    ),
+                },
+            ]
+    raise RuntimeError("Validation-example collection ended unexpectedly")
+
+
+def generate_validated_pattern(
+    client: openai.OpenAI,
+    model: str,
+    original_message: dict,
+    initial_model_response: str,
+    examples: list[dict],
+    sample_page_texts: dict[int, str],
     max_tokens: int,
     retries: int,
     timeout: float,
-) -> tuple[dict, str, list[dict[str, str]]]:
-    messages = [original_message]
+) -> tuple[str, object, str, list[dict[str, str]]]:
     failures = []
+    model_response = initial_model_response
     for attempt in range(retries + 1):
-        model_response = request_model(client, model, messages, max_tokens)
         try:
-            rule = parse_regex_rule(model_response)
-            compiled = compile_rule(rule)
-            validate_rule(rule, compiled, sample_texts, timeout)
-            return rule, model_response, failures
+            pattern = parse_regex_pattern(model_response)
+            compiled = compile_pattern(pattern)
+            validate_pattern(compiled, examples, sample_page_texts, timeout)
+            return pattern, compiled, model_response, failures
         except InvalidRegexRuleError as error:
             validation_error = str(error)
             failures.append(
@@ -472,7 +552,7 @@ def generate_regex_rule(
                     f"{validation_error}"
                 ) from error
             print(
-                f"Invalid regex rule; requesting correction ({attempt + 1}/{retries}): "
+                f"Regex failed independent tests; recreating ({attempt + 1}/{retries}): "
                 f"{validation_error}",
                 file=sys.stderr,
             )
@@ -482,13 +562,15 @@ def generate_regex_rule(
                 {
                     "role": "user",
                     "content": (
-                        "The proposed rule failed deterministic validation with this "
-                        f"error:\n{validation_error}\n\nCorrect the rule. Return only "
-                        "the required JSON object, use exact examples from the supplied "
-                        "layout text, and keep the transaction_value capture exact."
+                        "The regex failed these independently collected tests:\n"
+                        f"{validation_error}\n\nGround-truth examples:\n"
+                        f"{json.dumps(examples, ensure_ascii=False)}\n\n"
+                        "Create a corrected regex. Return only the pattern itself, "
+                        "with no JSON, Markdown, flags, or explanation."
                     ),
                 },
             ]
+            model_response = request_model(client, model, messages, max_tokens)
     raise RuntimeError("Regex generation ended unexpectedly")
 
 
@@ -559,6 +641,62 @@ def find_unmatched_candidates(
                 }
             )
     return candidates
+
+
+def regex_explanation_prompt(
+    pattern: str,
+    examples: list[dict],
+    transaction_count: int,
+    unmatched_count: int,
+    representative_transactions: list[dict],
+    representative_candidates: list[dict],
+) -> str:
+    execution_summary = {
+        "validated_examples": examples,
+        "total_matches": transaction_count,
+        "unmatched_transaction_like_lines": unmatched_count,
+        "representative_matches": representative_transactions,
+        "representative_unmatched_candidates": representative_candidates,
+    }
+    return f"""Explain what this regex actually did after it was validated and run on
+the bank statement. Describe how it identifies transaction records, which named group
+it returns, what the observed execution counts mean, and any limitations suggested by
+the unmatched candidates. Do not invent behavior that is not visible in the pattern
+or execution summary. Return plain text, not JSON or Markdown code fences.
+
+REGEX PATTERN
+{pattern}
+
+EXECUTION SUMMARY
+{json.dumps(execution_summary, ensure_ascii=False)}
+"""
+
+
+def explain_regex(
+    client: openai.OpenAI,
+    model: str,
+    pattern: str,
+    examples: list[dict],
+    transaction_count: int,
+    unmatched_count: int,
+    representative_transactions: list[dict],
+    representative_candidates: list[dict],
+    max_tokens: int,
+) -> str:
+    prompt = regex_explanation_prompt(
+        pattern,
+        examples,
+        transaction_count,
+        unmatched_count,
+        representative_transactions,
+        representative_candidates,
+    )
+    return request_model(
+        client,
+        model,
+        [{"role": "user", "content": prompt}],
+        min(max_tokens, 1_200),
+    ).strip()
 
 
 def create_workbook():
@@ -635,21 +773,23 @@ def populate_rule_sheet(
     sheet,
     pdf: Path,
     sample_pages: list[int],
-    rule: dict,
-    model_response: str,
+    pattern: str,
+    validation_examples: list[dict],
+    explanation: str,
+    pattern_response: str,
+    validation_response: str,
     retry_count: int,
 ) -> None:
     rows = [
         ["source_pdf", str(pdf)],
         ["sample_pages", ",".join(str(page) for page in sample_pages)],
-        ["pattern", rule["pattern"]],
-        ["flags", json.dumps(rule["flags"])],
-        ["transaction_value_group", rule["transaction_value_group"]],
-        ["explanation", rule["explanation"]],
-        ["must_match", json.dumps(rule["must_match"], ensure_ascii=False)],
-        ["must_not_match", json.dumps(rule["must_not_match"], ensure_ascii=False)],
+        ["pattern", pattern],
+        ["automatic_flags", "VERSION1, MULTILINE"],
+        ["validation_examples", json.dumps(validation_examples, ensure_ascii=False)],
         ["validation_retry_count", retry_count],
-        ["raw_model_response", model_response],
+        ["post_run_explanation", explanation],
+        ["raw_pattern_response", pattern_response],
+        ["raw_validation_response", validation_response],
     ]
     for row in rows:
         append_text_row(sheet, row)
@@ -706,20 +846,52 @@ def main() -> int:
             api_key="not-needed",
             timeout=600,
         )
-        original_message = build_sample_message(
-            page_texts, sample_pages, image_paths, args.prompt
+        regex_message = build_sample_message(
+            page_texts,
+            sample_pages,
+            image_paths,
+            regex_generation_prompt(args.prompt),
         )
-        sample_texts = [page_texts[page - 1] for page in sample_pages]
+        sample_page_texts = {
+            page: page_texts[page - 1] for page in sample_pages
+        }
         print(
-            f"Asking {args.model} to generate a regex from pages "
+            f"Stage 1/4: asking {args.model} for only a regex pattern from pages "
             f"{','.join(str(page) for page in sample_pages)}...",
             file=sys.stderr,
         )
-        rule, model_response, failures = generate_regex_rule(
+        initial_pattern_response = request_model(
             client,
             args.model,
-            original_message,
-            sample_texts,
+            [regex_message],
+            args.max_tokens,
+        )
+        print(
+            "Stage 2/4: collecting independent transaction examples and testing "
+            "the pattern...",
+            file=sys.stderr,
+        )
+        validation_message = build_sample_message(
+            page_texts,
+            sample_pages,
+            image_paths,
+            validation_examples_prompt(),
+        )
+        validation_examples, validation_response = collect_validation_examples(
+            client,
+            args.model,
+            validation_message,
+            sample_page_texts,
+            args.max_tokens,
+            args.rule_retries,
+        )
+        pattern, compiled, pattern_response, failures = generate_validated_pattern(
+            client,
+            args.model,
+            regex_message,
+            initial_pattern_response,
+            validation_examples,
+            sample_page_texts,
             args.max_tokens,
             args.rule_retries,
             args.regex_timeout,
@@ -728,7 +900,7 @@ def main() -> int:
         if temporary_directory is not None:
             temporary_directory.cleanup()
 
-    compiled = compile_rule(rule)
+    print("Stage 3/4: applying the validated regex to every page...", file=sys.stderr)
     workbook = create_workbook()
     transactions_sheet = workbook["Transactions"]
     verification_sheet = workbook["Verification"]
@@ -737,9 +909,6 @@ def main() -> int:
     retries_sheet = workbook["Regex Retries"]
     pages_sheet = workbook["Page Text"]
 
-    populate_rule_sheet(
-        rule_sheet, pdf, sample_pages, rule, model_response, len(failures)
-    )
     for failure in failures:
         append_text_row(
             retries_sheet,
@@ -752,6 +921,8 @@ def main() -> int:
 
     transaction_count = 0
     unmatched_count = 0
+    representative_transactions = []
+    representative_candidates = []
     for page, page_text in enumerate(page_texts, start=1):
         transactions, matched_lines = find_page_transactions(
             compiled, page_text, page, args.regex_timeout
@@ -780,6 +951,36 @@ def main() -> int:
         append_text_row(pages_sheet, [page, page_text])
         transaction_count += len(transactions)
         unmatched_count += len(candidates)
+        remaining_transactions = 5 - len(representative_transactions)
+        if remaining_transactions > 0:
+            representative_transactions.extend(transactions[:remaining_transactions])
+        remaining_candidates = 5 - len(representative_candidates)
+        if remaining_candidates > 0:
+            representative_candidates.extend(candidates[:remaining_candidates])
+
+    print("Stage 4/4: explaining the regex after execution...", file=sys.stderr)
+    explanation = explain_regex(
+        client,
+        args.model,
+        pattern,
+        validation_examples,
+        transaction_count,
+        unmatched_count,
+        representative_transactions,
+        representative_candidates,
+        args.max_tokens,
+    )
+    populate_rule_sheet(
+        rule_sheet,
+        pdf,
+        sample_pages,
+        pattern,
+        validation_examples,
+        explanation,
+        pattern_response,
+        validation_response,
+        len(failures),
+    )
 
     workbook.save(output)
     print(

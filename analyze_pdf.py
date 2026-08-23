@@ -311,6 +311,9 @@ def request_model(
         raise RuntimeError(
             f"Unexpected llama.cpp response: {response.model_dump_json()}"
         )
+    print("----- llama.cpp response -----", file=sys.stderr)
+    print(choice.message.content, file=sys.stderr)
+    print("----- end llama.cpp response -----", file=sys.stderr)
     return choice.message.content
 
 

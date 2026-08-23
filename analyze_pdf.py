@@ -705,6 +705,7 @@ def main() -> int:
             base_url=args.base_url,
             api_key="not-needed",
             timeout=600,
+            n_ctx=8192*2
         )
         original_message = build_sample_message(
             page_texts, sample_pages, image_paths, args.prompt

@@ -72,7 +72,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-tokens",
         type=int,
-        default=2400,
+        default=4800,
         help="Maximum tokens for each regex-generation response (default: 2400)",
     )
     parser.add_argument(

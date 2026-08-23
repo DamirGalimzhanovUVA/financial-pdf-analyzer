@@ -646,32 +646,15 @@ def find_unmatched_candidates(
     return candidates
 
 
-def regex_explanation_prompt(
-    pattern: str,
-    examples: list[dict],
-    transaction_count: int,
-    unmatched_count: int,
-    representative_transactions: list[dict],
-    representative_candidates: list[dict],
-) -> str:
-    execution_summary = {
-        "validated_examples": examples,
-        "total_matches": transaction_count,
-        "unmatched_transaction_like_lines": unmatched_count,
-        "representative_matches": representative_transactions,
-        "representative_unmatched_candidates": representative_candidates,
-    }
-    return f"""Explain what this regex actually did after it was validated and run on
-the bank statement. Describe how it identifies transaction records, which named group
-it returns, what the observed execution counts mean, and any limitations suggested by
-the unmatched candidates. Do not invent behavior that is not visible in the pattern
-or execution summary. Return plain text, not JSON or Markdown code fences.
+def regex_explanation_prompt(pattern: str) -> str:
+    return f"""Explain this regex itself. Describe its anchors, groups, character
+classes, quantifiers, inline flags, transaction-record matching strategy, and exactly
+what the named transaction_value group captures. Mention limitations that are directly
+visible in the pattern. Do not discuss execution results, match counts, sample values,
+or unmatched candidates. Return plain text, not JSON or Markdown code fences.
 
 REGEX PATTERN
 {pattern}
-
-EXECUTION SUMMARY
-{json.dumps(execution_summary, ensure_ascii=False)}
 """
 
 
@@ -679,21 +662,9 @@ def explain_regex(
     client: openai.OpenAI,
     model: str,
     pattern: str,
-    examples: list[dict],
-    transaction_count: int,
-    unmatched_count: int,
-    representative_transactions: list[dict],
-    representative_candidates: list[dict],
     max_tokens: int,
 ) -> str:
-    prompt = regex_explanation_prompt(
-        pattern,
-        examples,
-        transaction_count,
-        unmatched_count,
-        representative_transactions,
-        representative_candidates,
-    )
+    prompt = regex_explanation_prompt(pattern)
     return request_model(
         client,
         model,
@@ -790,7 +761,7 @@ def populate_rule_sheet(
         ["automatic_flags", "VERSION1, MULTILINE"],
         ["validation_examples", json.dumps(validation_examples, ensure_ascii=False)],
         ["validation_retry_count", retry_count],
-        ["post_run_explanation", explanation],
+        ["regex_explanation", explanation],
         ["raw_pattern_response", pattern_response],
         ["raw_validation_response", validation_response],
     ]
@@ -926,8 +897,6 @@ def main() -> int:
 
     transaction_count = 0
     unmatched_count = 0
-    representative_transactions = []
-    representative_candidates = []
     for page, page_text in enumerate(page_texts, start=1):
         transactions, matched_lines = find_page_transactions(
             compiled, page_text, page, args.regex_timeout
@@ -956,23 +925,11 @@ def main() -> int:
         append_text_row(pages_sheet, [page, page_text])
         transaction_count += len(transactions)
         unmatched_count += len(candidates)
-        remaining_transactions = 5 - len(representative_transactions)
-        if remaining_transactions > 0:
-            representative_transactions.extend(transactions[:remaining_transactions])
-        remaining_candidates = 5 - len(representative_candidates)
-        if remaining_candidates > 0:
-            representative_candidates.extend(candidates[:remaining_candidates])
-
-    print("Stage 3/3: explaining the regex after execution...", file=sys.stderr)
+    print("Stage 3/3: explaining the regex itself...", file=sys.stderr)
     explanation = explain_regex(
         client,
         args.model,
         pattern,
-        validation_examples,
-        transaction_count,
-        unmatched_count,
-        representative_transactions,
-        representative_candidates,
         args.max_tokens,
     )
     populate_rule_sheet(

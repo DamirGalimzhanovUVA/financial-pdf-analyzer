@@ -17,8 +17,8 @@ The generated Excel workbook contains:
 - `Verification`: match and review counts for every page.
 - `Unmatched Candidates`: unmatched lines containing both a date-like token and
   an amount-like token.
-- `Regex Rule`: the generated pattern, raw model response, and a post-run explanation
-  of what the regex actually matched.
+- `Regex Rule`: the generated pattern, raw model response, and an explanation of the
+  regex itself.
 - `Regex Retries`: invalid rules and the deterministic validation errors returned
   to the model for correction.
 - `Page Text`: the exact `pdftotext -layout` input used by the regex.
@@ -27,7 +27,7 @@ The model work currently runs in three stages:
 
 1. Generate only the regex pattern, with no JSON wrapper or explanation.
 2. Apply the compiled regex locally to every page.
-3. Explain the regex after execution using the observed matches and review counts.
+3. Explain the regex itself, including its groups, anchors, and capture behavior.
 
 The independent transaction-example validation stage is temporarily commented out in
 `analyze_pdf.py`. The active path checks that the pattern compiles and contains the

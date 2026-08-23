@@ -855,11 +855,11 @@ def main() -> int:
             image_paths,
             regex_generation_prompt(args.prompt),
         )
-        sample_page_texts = {
-            page: page_texts[page - 1] for page in sample_pages
-        }
+        # sample_page_texts = {
+        #     page: page_texts[page - 1] for page in sample_pages
+        # }
         print(
-            f"Stage 1/4: asking {args.model} for only a regex pattern from pages "
+            f"Stage 1/3: asking {args.model} for only a regex pattern from pages "
             f"{','.join(str(page) for page in sample_pages)}...",
             file=sys.stderr,
         )
@@ -869,41 +869,43 @@ def main() -> int:
             [regex_message],
             args.max_tokens,
         )
-        print(
-            "Stage 2/4: collecting independent transaction examples and testing "
-            "the pattern...",
-            file=sys.stderr,
-        )
-        validation_message = build_sample_message(
-            page_texts,
-            sample_pages,
-            image_paths,
-            validation_examples_prompt(),
-        )
-        validation_examples, validation_response = collect_validation_examples(
-            client,
-            args.model,
-            validation_message,
-            sample_page_texts,
-            args.max_tokens,
-            args.rule_retries,
-        )
-        pattern, compiled, pattern_response, failures = generate_validated_pattern(
-            client,
-            args.model,
-            regex_message,
-            initial_pattern_response,
-            validation_examples,
-            sample_page_texts,
-            args.max_tokens,
-            args.rule_retries,
-            args.regex_timeout,
-        )
+        # Runtime example collection and regex testing are temporarily disabled.
+        # validation_message = build_sample_message(
+        #     page_texts,
+        #     sample_pages,
+        #     image_paths,
+        #     validation_examples_prompt(),
+        # )
+        # validation_examples, validation_response = collect_validation_examples(
+        #     client,
+        #     args.model,
+        #     validation_message,
+        #     sample_page_texts,
+        #     args.max_tokens,
+        #     args.rule_retries,
+        # )
+        # pattern, compiled, pattern_response, failures = generate_validated_pattern(
+        #     client,
+        #     args.model,
+        #     regex_message,
+        #     initial_pattern_response,
+        #     validation_examples,
+        #     sample_page_texts,
+        #     args.max_tokens,
+        #     args.rule_retries,
+        #     args.regex_timeout,
+        # )
+        pattern = parse_regex_pattern(initial_pattern_response)
+        compiled = compile_pattern(pattern)
+        pattern_response = initial_pattern_response
+        validation_examples = []
+        validation_response = "Runtime validation stage disabled"
+        failures = []
     finally:
         if temporary_directory is not None:
             temporary_directory.cleanup()
 
-    print("Stage 3/4: applying the validated regex to every page...", file=sys.stderr)
+    print("Stage 2/3: applying the regex to every page...", file=sys.stderr)
     workbook = create_workbook()
     transactions_sheet = workbook["Transactions"]
     verification_sheet = workbook["Verification"]
@@ -961,7 +963,7 @@ def main() -> int:
         if remaining_candidates > 0:
             representative_candidates.extend(candidates[:remaining_candidates])
 
-    print("Stage 4/4: explaining the regex after execution...", file=sys.stderr)
+    print("Stage 3/3: explaining the regex after execution...", file=sys.stderr)
     explanation = explain_regex(
         client,
         args.model,
